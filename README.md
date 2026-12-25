@@ -3,6 +3,9 @@
 [![Deterministic](https://img.shields.io/badge/deterministic-seed%20%2B%20hash-2dd4bf)](#determinism-and-the-duel-hash)
 [![No dependencies](https://img.shields.io/badge/dependencies-none-fbbf24)](#open-the-app)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![make.fun · u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
+[![rank](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/wantorieta15/botarena-20261226-akun1/rank.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
+[![reward](https://make.fun/badge/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b/wantorieta15/botarena-20261226-akun1/reward.svg)](https://make.fun/bounty/u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b?utm_source=github&utm_medium=readme&utm_campaign=u-freigeist-build-botarena-a-replayable-duel-arena-99ce2e6b)
 
 Two bidding bots. Thirty delivery orders. Twenty-four capacity each. The lowest valid
 sealed bid wins the order and earns `bid − cost`; then the same thirty orders run again
