@@ -1,11 +1,18 @@
 // BotArena app — five screens over one real deterministic engine (engine.js + bots.js).
-// Arena plays a duel order by order, Replay re-opens any seed and explains every order,
-// Leaderboard round-robins all eight bots, Compare measures Taktik v1 against v2 on
-// identical seeds, and Developer documents the bot interface with log export/import.
+// Arena plays a duel order by order with live momentum analytics, Replay re-opens any
+// seed, explains every order and explores what-if bids, Leaderboard is a rated
+// round-robin (Elo + form), Compare measures Taktik v1 against v2 on identical seeds,
+// and Developer documents the bot interface with log export/import + hash verify.
 // Screenshot mode (?shot=arena|replay|leaderboard|compare&seed=7) pins a fixed state.
 
-import { runDuel, runRoundRobin, hashDuelLog, DUEL_RULES } from './engine.js';
+import {
+  runDuel, runRoundRobin, DUEL_RULES, whatIfBid, momentumAnalytics,
+  exportDuelLogJson, importDuelLogJson, verifyReplayHash,
+} from './engine.js';
 import { ALL_BOTS, BOT_INTERFACE, botById } from './bots.js';
+
+export const APP_SCREENS = 'Arena momentum · Replay what-if bid explorer + export/import verify · Leaderboard rated Elo+form · Compare v1→v2 · Developer bid(state)';
+export { exportDuelLogJson, importDuelLogJson, verifyReplayHash, whatIfBid };
 
 const params = new URLSearchParams(location.search);
 const shot = params.get('shot');
@@ -17,7 +24,9 @@ const state = {
   botBId: params.get('b') || 'taktik-v2',
   seed: Number(params.get('seed') || 7),
   step: 45,
-  replayStep: 60,
+  replayStep: Math.min(60, Math.max(1, Number(params.get('step') || 60))),
+  whatIf: { step: 0, value: null },
+  replayStatus: '',
   playing: false,
   timer: null,
   importedLog: null,
@@ -117,12 +126,24 @@ function sizeBlocks(size) {
   return `<div class="size-blocks" role="img" aria-label="order size ${size} of 5 capacity units">${Array.from({ length: 5 }, (_, i) => `<i class="${i < size ? 'filled' : 'empty'}"></i>`).join('')}</div><div class="size-label">capacity units</div>`;
 }
 
-function botCard({ bot, side, seat, score, capacity, bid, valid, reason, isWinner, margin, tieBreak }) {
+function momentumStrip({ points, wins, windowMargins, projected, ordersLeft, capacity }) {
+  // Last-10-orders momentum: points won, a bar per order, pace projection and
+  // the capacity still in hand for the orders that remain.
+  const maxMargin = Math.max(1, ...windowMargins);
+  const bars = windowMargins.map((m) => `<i style="height:${m === 0 ? 12 : 22 + Math.round((m / maxMargin) * 78)}%" class="${m === 0 ? 'zero' : ''}" title="+${m}"></i>`).join('');
+  return `<div class="momentum">
+    <div class="momentum-head"><span>MOMENTUM · LAST ${windowMargins.length}</span><b>+${points}</b><span class="momentum-won">${wins} won</span></div>
+    <div class="momentum-bars">${bars}</div>
+    <div class="momentum-foot">pace proj. <b>${projected}</b> · cap left <b>${capacity}/24</b> · ${ordersLeft} orders left</div>
+  </div>`;
+}
+
+function botCard({ bot, side, seat, score, capacity, bid, valid, reason, isWinner, margin, tieBreak, momentum }) {
   const bidHtml = bid === null || bid === undefined
     ? '<span class="bid-num pass">PASS</span>'
     : `<span class="bid-num">${bid}</span>`;
   const note = bid === null || bid === undefined ? 'no bid this order'
-    : valid ? (isWinner ? `wins · earns +${margin}` : tieBreak ? 'valid — loses the tie to Seat A' : 'valid, but not lowest')
+    : valid ? (isWinner ? `wins · earns +${margin}` : tieBreak ? 'loses tie to Seat A' : 'valid, but not lowest')
       : `invalid: ${esc(reason)}`;
   return `<section class="bot-card side-${side}${isWinner ? ' winner' : ''}">
     <div class="card-top"><div class="seat-tag">SEAT ${seat}${seat === 'A' ? ' · WINS TIES' : ''}</div>${isWinner ? `<div class="win-badge">★ WINS ORDER +${margin}</div>` : ''}</div>
@@ -130,6 +151,7 @@ function botCard({ bot, side, seat, score, capacity, bid, valid, reason, isWinne
     <div class="bot-style">${esc(bot.style)}</div>
     <div class="score-row"><span class="score-label">SCORE</span><span class="score-num">${score}</span>${isWinner ? `<span class="earned">+${margin}</span>` : ''}</div>
     <div class="cap-row"><span class="cap-label">CAPACITY</span><span class="cap-num">${capacity}</span><span class="cap-label">/ 24</span>${pips(capacity)}</div>
+    ${momentumStrip(momentum)}
     <div class="bid-box"><span class="bid-label">SEALED BID</span>${bidHtml}<span class="bid-note">${note}</span></div>
   </section>`;
 }
@@ -152,6 +174,15 @@ export function renderArena(log) {
         : 'No valid bid — nobody earns.';
   const finalNote = step === 60
     ? `<div class="verdict">${log.winner === 'draw' ? `DRAW ${log.totalA}–${log.totalB}` : `${esc(log.winnerName)} WINS ${log.totalA}–${log.totalB}`}</div>` : '';
+  const momentum = momentumAnalytics(entries, step);
+  const momentumA = {
+    points: momentum.pointsA, wins: momentum.winsA, windowMargins: momentum.windowMarginsA,
+    projected: momentum.projectedA, ordersLeft: momentum.ordersLeft, capacity: capA,
+  };
+  const momentumB = {
+    points: momentum.pointsB, wins: momentum.winsB, windowMargins: momentum.windowMarginsB,
+    projected: momentum.projectedB, ordersLeft: momentum.ordersLeft, capacity: capB,
+  };
   return `<main class="screen">
     <div class="controls">
       <label>BOT A</label><select data-field="botAId">${botOptions(state.botAId)}</select>
@@ -164,7 +195,7 @@ export function renderArena(log) {
       <div class="step-label"><span class="leg">LEG ${leg}/2</span> · ORDER ${shownOrder ? shownOrder.index + 1 : 30}/30 · ${step}/60 PLAYED</div>
     </div>
     <div class="arena-grid">
-      ${botCard({ bot: botById(state.botAId), side: 'a', seat: seatA, score: scoreA, capacity: capA, bid: entry?.botABid ?? null, valid: entry?.botAValid, reason: entry?.leg === 1 ? entry.reasonA : entry?.reasonB, isWinner: entry?.winnerBot === 'A', margin: entry?.margin ?? 0, tieBreak: entry?.tieBreak })}
+      ${botCard({ bot: botById(state.botAId), side: 'a', seat: seatA, score: scoreA, capacity: capA, bid: entry?.botABid ?? null, valid: entry?.botAValid, reason: entry?.leg === 1 ? entry.reasonA : entry?.reasonB, isWinner: entry?.winnerBot === 'A', margin: entry?.margin ?? 0, tieBreak: entry?.tieBreak, momentum: momentumA })}
       <section class="order-card">
         <div class="order-kicker">DELIVERY ORDER · LEG ${leg}</div>
         <div class="order-num">#${shownOrder.index + 1} <span style="color:var(--muted);font-size:30px">/ 30</span></div>
@@ -178,13 +209,42 @@ export function renderArena(log) {
         ${finalNote}
         <p class="explain">${entry ? esc(entry.explanation) : 'Both bots see size, ceiling and their own capacity — never the rival bid. Valid: cost &lt; bid ≤ ceiling.'}</p>
       </section>
-      ${botCard({ bot: botById(state.botBId), side: 'b', seat: seatA === 'A' ? 'B' : 'A', score: scoreB, capacity: capB, bid: entry?.botBBid ?? null, valid: entry?.botBValid, reason: entry?.leg === 1 ? entry.reasonB : entry?.reasonA, isWinner: entry?.winnerBot === 'B', margin: entry?.margin ?? 0, tieBreak: entry?.tieBreak })}
+      ${botCard({ bot: botById(state.botBId), side: 'b', seat: seatA === 'A' ? 'B' : 'A', score: scoreB, capacity: capB, bid: entry?.botBBid ?? null, valid: entry?.botBValid, reason: entry?.leg === 1 ? entry.reasonB : entry?.reasonA, isWinner: entry?.winnerBot === 'B', margin: entry?.margin ?? 0, tieBreak: entry?.tieBreak, momentum: momentumB })}
     </div>
     <div class="arena-bottom">
-      <div class="panel"><h3>SCORE RACE — TEAL ${esc(log.botA.name.toUpperCase())} vs AMBER ${esc(log.botB.name.toUpperCase())} · FINAL ${log.totalA}–${log.totalB}</h3>${scoreChartSvg(log, step)}</div>
-      <div class="panel"><h3>ORDER HISTORY (LEG.ORDER +MARGIN)</h3><div class="history-chips">${historyChips(log, step, false, 18) || '<span class="chip none">no orders yet</span>'}</div></div>
+      <div class="panel"><h3>SCORE RACE — TEAL ${esc(log.botA.name.toUpperCase())} vs AMBER ${esc(log.botB.name.toUpperCase())} · ${step === 60 ? `FINAL ${log.totalA}–${log.totalB}` : `LIVE ${scoreA}–${scoreB}`}</h3>${scoreChartSvg(log, step)}</div>
+      <div class="panel"><h3>ORDER HISTORY (LEG.ORDER +MARGIN)</h3><div class="history-chips">${historyChips(log, step, false, 12) || '<span class="chip none">no orders yet</span>'}</div></div>
     </div>
   </main>`;
+}
+
+function whatIfPanel(active, entry, step) {
+  // What-if bid explorer: for the bot that lost (or passed) this order, show the
+  // exact bid that would have flipped it, and let the reader drag a stepper /
+  // slider across every legal bid to see win, tie and lose outcomes live.
+  const loserSeat = entry.winnerSeat === 'A' ? 'B' : 'A';
+  const loserName = (entry.leg === 1) === (loserSeat === 'A') ? active.botA.name : active.botB.name;
+  const probe = whatIfBid(entry, loserSeat, entry.ceiling);
+  const fallback = probe.thresholdBid ?? Math.min(entry.ceiling, entry.cost + 1);
+  const value = state.whatIf.step === step && state.whatIf.value !== null
+    ? Math.min(entry.ceiling, Math.max(entry.cost + 1, state.whatIf.value)) : fallback;
+  const result = whatIfBid(entry, loserSeat, value);
+  const headline = probe.blockedByCapacity
+    ? `no bid could win — needs ${entry.size} capacity, only ${probe.capacityBefore} left`
+    : probe.thresholdBid === null
+      ? `no valid bid flips it — rival bid ${probe.rivalBid} is already at cost + 1`
+      : `bid ≤ ${probe.thresholdBid} would have won · +${probe.thresholdMargin}`;
+  return `<div class="panel whatif">
+    <h3>WHAT-IF BID EXPLORER — ${esc(loserName.toUpperCase())} (SEAT ${loserSeat}) ${entry.winnerSeat ? 'LOST THIS ORDER' : '— NOBODY WON IT'}</h3>
+    <div class="whatif-headline">${headline}</div>
+    <div class="whatif-controls">
+      <button class="btn step-btn" data-action="whatif-dec" aria-label="Lower hypothetical bid">−</button>
+      <input class="range whatif-range" type="range" min="${entry.cost + 1}" max="${entry.ceiling}" value="${value}" data-field="whatIf" aria-label="Hypothetical bid">
+      <button class="btn step-btn" data-action="whatif-inc" aria-label="Raise hypothetical bid">+</button>
+      <span class="whatif-value">bid ${value}</span>
+      <span class="whatif-outcome ${result.wouldWin ? 'win' : 'lose'}">${result.wouldWin ? `✓ wins +${result.marginIfWin}` : `✗ ${esc(result.outcome)}`}</span>
+    </div>
+  </div>`;
 }
 
 export function renderReplay(log) {
@@ -223,12 +283,18 @@ export function renderReplay(log) {
           ${mini(active.botA.name, 'a', seatA, entry.botABid, entry.botAValid, entry.botAScoreAfter, entry.botACapacityAfter, entry.winnerBot === 'A')}
           ${mini(active.botB.name, 'b', seatA === 'A' ? 'B' : 'A', entry.botBBid, entry.botBValid, entry.botBScoreAfter, entry.botBCapacityAfter, entry.winnerBot === 'B')}
         </div>
-        <div class="panel"><h3>SCORE RACE TO STEP ${step}</h3>${scoreChartSvg(active, step)}</div>
+        ${whatIfPanel(active, entry, step)}
       </div>
       <div class="panel timeline"><h3>ALL 60 ORDERS — CLICK TO JUMP (TEAL = ${esc(active.botA.name.toUpperCase())}, AMBER = ${esc(active.botB.name.toUpperCase())})</h3>
         <div class="history-chips">${historyChips(active, 60, true)}</div>
         <p class="foot-note" style="margin-top:10px">Determinism check: re-running seed ${active.seed} with these bots reproduces hash #${active.hash} exactly — every bid, pass and tie-break.</p>
       </div>
+    </div>
+    <div class="log-strip">
+      <button class="btn primary" data-action="export-log">⬇ Export log JSON</button>
+      <label class="btn" style="cursor:pointer">⬆ Import &amp; verify hash<input type="file" accept="application/json,.json" data-field="importFile" hidden></label>
+      <span class="verify-badge ${verifyReplayHash(active).ok ? 'ok' : 'bad'}">${verifyReplayHash(active).ok ? `✓ HASH VERIFIED #${active.hash}` : '✗ HASH MISMATCH'}</span>
+      <span class="log-strip-note">${esc(state.replayStatus || 'Export the full duel log, change one bid, re-import — verification fails. That is the replay guarantee.')}</span>
     </div>
   </main>`;
 }
@@ -250,17 +316,20 @@ export function renderLeaderboard() {
   }
   const rows = state.leaderboard;
   const maxPts = rows[0].leaguePoints;
+  const formChips = (form) => form.map((r) => `<span class="form-chip form-${r.toLowerCase()}">${r}</span>`).join('');
   return `<main class="screen">
     <div class="title-row"><div class="screen-title">Leaderboard</div>
-    <div class="screen-sub">8 bots · every ordered pair (both seat orders) · <b>10 seeds</b> per pairing · 560 duels · league points 3 / 1 / 0</div></div>
-    <table class="board"><thead><tr><th>BOT</th><th>PLAYED</th><th>W</th><th>D</th><th>L</th><th>AVG SCORE</th><th>AVG DIFF</th><th>LEAGUE PTS</th></tr></thead>
+    <div class="screen-sub">Rated round-robin · 8 bots · both seat orders · <b>10 seeds</b> per pairing · 560 duels · Elo rating (start 1500, K=24) · form = last 5 duels</div></div>
+    <table class="board"><thead><tr><th>BOT</th><th>RATING</th><th>FORM</th><th>W</th><th>D</th><th>L</th><th>AVG SCORE</th><th>AVG DIFF</th><th>LEAGUE PTS</th></tr></thead>
     <tbody>${rows.map((row, i) => `<tr class="${i === 0 ? 'top' : ''}">
       <td><span class="rank">${i + 1}</span><span class="bot-dot" style="background:${row.bot.color}"></span>${esc(row.bot.name)}</td>
-      <td>${row.played}</td><td>${row.wins}</td><td>${row.draws}</td><td>${row.losses}</td>
+      <td class="rating-cell">${row.rating}</td>
+      <td><span class="form-chips">${formChips(row.form)}</span></td>
+      <td>${row.wins}</td><td>${row.draws}</td><td>${row.losses}</td>
       <td>${row.avgScore.toFixed(1)}</td><td>${row.avgDiff >= 0 ? '+' : ''}${row.avgDiff.toFixed(1)}</td>
       <td><b>${row.leaguePoints}</b><div class="pts-bar" style="width:${Math.round((row.leaguePoints / maxPts) * 130)}px"></div></td></tr>`).join('')}
     </tbody></table>
-    <p class="foot-note">No bot runs away with it: rock-paper-scissors matchups keep the table honest — Sprint steals volume, Marge protects margin, Sniper waits, Orakel reads your remaining capacity from public history. Recompute any duel from its seed in Replay.</p>
+    <p class="foot-note">Every bot plays 140 duels. No bot runs away with it: rock-paper-scissors matchups keep the table honest — Sprint steals volume, Marge protects margin, Sniper waits, Orakel reads your remaining capacity from public history. Recompute any duel from its seed in Replay.</p>
   </main>`;
 }
 
@@ -311,21 +380,15 @@ export function renderCompare() {
     <div class="panel"><h3>ORDERS WHOSE OUTCOME CHANGED — SEED 7 vs SPRINT (v1 ${v1Log.totalA}–${v1Log.totalB} #${v1Log.hash} → v2 ${v2Log.totalA}–${v2Log.totalB} #${v2Log.hash}) · ${changed.length} OF 60 CHANGED</h3>
       <div class="changed-list">${changed.slice(0, 8).map(({ e1, e2 }) => `<div>Leg ${e1.leg} #${e1.orderIndex + 1} size ${e1.size} ceil ${e1.ceiling}: v1 bid ${e1.botABid ?? 'PASS'} → ${e1.winnerBot === 'A' ? `won +${e1.margin}` : 'lost/pass'} · <b>v2 bid ${e2.botABid ?? 'PASS'} → ${e2.winnerBot === 'A' ? `won +${e2.margin}` : 'lost/pass'}</b></div>`).join('')}</div>
     </div>
-    <div class="dev-strip"><b>Developer:</b><code>bid(state) → integer | null</code><span>state = size, ceiling, cost, myCapacity, seat, leg, scores, public history — never the rival bid.</span>
-    <button class="btn" data-action="screen" data-screen="developer">Interface + export/import JSON →</button></div>
+    <div class="dev-strip">
+      <div class="dev-strip-code">
+        <code class="dev-interface">bid(state) → integer | null</code>
+        <code>exportDuelLogJson · importDuelLogJson · verifyReplayHash · whatIfBid</code>
+        <span>state = size, ceiling, cost, myCapacity, seat, leg, scores, public history — never the rival bid.</span>
+      </div>
+      <button class="btn primary dev-strip-btn" data-action="screen" data-screen="developer">Developer: interface +<br>export / import JSON →</button>
+    </div>
   </main>`;
-}
-
-export function exportDuelLogJson(log) {
-  return JSON.stringify(log, null, 2);
-}
-
-export function importDuelLogJson(text) {
-  const parsed = JSON.parse(text);
-  if (parsed.schema !== 'botarena/duel-log/v1') throw new Error('Not a botarena/duel-log/v1 document.');
-  const recomputed = hashDuelLog(parsed);
-  if (recomputed !== parsed.hash) throw new Error(`Hash mismatch: log says #${parsed.hash}, recomputed #${recomputed}. The log was altered.`);
-  return parsed;
 }
 
 export function renderDeveloper(log) {
@@ -345,15 +408,18 @@ ${esc(BOT_INTERFACE.example)}
 // Register it in bots.js ALL_BOTS and it joins
 // Arena, Replay, Leaderboard and Compare at once.
 // Engine: generateOrders(seed) · runDuel(a, b, seed)
-//         hashDuelLog(log) · explainOrder(entry)</pre>
+//         hashDuelLog(log) · explainOrder(entry)
+//         whatIfBid(entry, seat, bid) · momentumAnalytics(entries, step)
+//         exportDuelLogJson(log) · importDuelLogJson(text)
+//         verifyReplayHash(log) · runRoundRobin(bots, seeds) → Elo + form</pre>
         <p class="foot-note" style="margin-top:10px">Rules enforced by the engine, not by trust: ${DUEL_RULES.ordersPerLeg} orders, size ${DUEL_RULES.minSize}–${DUEL_RULES.maxSize}, ceiling ${DUEL_RULES.minCeiling}–${DUEL_RULES.maxCeiling}, cost ${DUEL_RULES.costPerUnit}/unit, ${DUEL_RULES.startCapacity} capacity per leg, lowest valid bid wins, tie → Seat ${DUEL_RULES.tieBreakSeat}, leg 2 seats swap on the same orders.</p>
       </div>
       <div class="panel"><h3>DUEL LOG — EXPORT / IMPORT (SEED ${log.seed} · #${log.hash})</h3>
         <div class="controls" style="margin-bottom:8px">
-          <button class="btn primary" data-action="export-log">Export current duel</button>
+          <button class="btn primary" data-action="export-log">Export log JSON</button>
           <button class="btn" data-action="download-log">⬇ Download JSON</button>
           <label class="btn" style="cursor:pointer">⬆ Upload JSON<input type="file" accept="application/json,.json" data-field="upload" hidden></label>
-          <button class="btn" data-action="import-log">Import + verify hash</button>
+          <button class="btn" data-action="import-log">Import &amp; verify hash</button>
         </div>
         <textarea class="logbox" data-field="logText" placeholder="Export fills this box with the full duel log (orders, both legs, every bid, hash). Paste a log here and Import to verify it in Replay.">${esc(state.logText)}</textarea>
         <div class="status-line${state.devError ? ' error' : ''}">${esc(state.devStatus)}</div>
@@ -404,7 +470,27 @@ document.getElementById('app').addEventListener('click', (event) => {
   if (action === 'replay-fwd') state.replayStep = Math.min(60, state.replayStep + 1);
   if (action === 'replay-back') state.replayStep = Math.max(1, state.replayStep - 1);
   if (action === 'replay-jump') state.replayStep = Number(target.dataset.step);
-  if (action === 'export-log') {
+  if (action === 'whatif-inc' || action === 'whatif-dec') {
+    const active = state.importedLog || duel();
+    const entry = flatEntries(active)[state.replayStep - 1];
+    const loserSeat = entry.winnerSeat === 'A' ? 'B' : 'A';
+    const probe = whatIfBid(entry, loserSeat, entry.ceiling);
+    const current = state.whatIf.step === state.replayStep && state.whatIf.value !== null
+      ? state.whatIf.value : (probe.thresholdBid ?? entry.cost + 1);
+    const next = current + (action === 'whatif-inc' ? 1 : -1);
+    state.whatIf = { step: state.replayStep, value: Math.min(entry.ceiling, Math.max(entry.cost + 1, next)) };
+  }
+  if (action === 'export-log' && state.screen === 'replay') {
+    const active = state.importedLog || duel();
+    const blob = new Blob([exportDuelLogJson(active)], { type: 'application/json' });
+    const anchor = document.createElement('a');
+    anchor.href = URL.createObjectURL(blob);
+    anchor.download = `botarena-seed${active.seed}-${active.hash}.json`;
+    anchor.click();
+    URL.revokeObjectURL(anchor.href);
+    state.replayStatus = `Exported botarena-seed${active.seed}-${active.hash}.json — import it back to verify the hash.`;
+  }
+  if (action === 'export-log' && state.screen !== 'replay') {
     state.logText = exportDuelLogJson(duel());
     state.devStatus = `Exported seed ${duel().seed} · #${duel().hash} (${state.logText.length} chars).`;
     state.devError = false;
@@ -448,6 +534,23 @@ document.getElementById('app').addEventListener('change', (event) => {
     state.importedLog = null;
     stopPlaying();
   }
+  if (field === 'importFile') {
+    const file = event.target.files?.[0];
+    if (file) {
+      file.text().then((text) => {
+        try {
+          const parsed = importDuelLogJson(text);
+          state.importedLog = parsed;
+          state.replayStep = 60;
+          state.replayStatus = `Imported ${file.name}: hash #${parsed.hash} verified ✓`;
+        } catch (error) {
+          state.replayStatus = `Import failed: ${error.message}`;
+        }
+        render();
+      });
+      return;
+    }
+  }
   if (field === 'upload') {
     const file = event.target.files?.[0];
     if (file) {
@@ -466,6 +569,7 @@ document.getElementById('app').addEventListener('change', (event) => {
 document.getElementById('app').addEventListener('input', (event) => {
   const field = event.target.dataset?.field;
   if (field === 'replayStep') { state.replayStep = Number(event.target.value); render(); }
+  if (field === 'whatIf') { state.whatIf = { step: state.replayStep, value: Number(event.target.value) }; render(); }
   if (field === 'logText') state.logText = event.target.value;
 });
 

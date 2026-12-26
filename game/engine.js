@@ -4,6 +4,11 @@
 // cost < bid <= ceiling and size <= remaining capacity, the lowest valid bid wins,
 // a tie goes to Seat A (fixed seat priority), the winner spends the capacity and
 // earns bid - cost, and the same 30 orders are replayed in leg 2 with seats swapped.
+// Analytics on top of the same log: whatIfBid (flip threshold for the losing seat),
+// momentumAnalytics (last-10 pace + projection), rated round-robin (Elo + form),
+// and exportDuelLogJson / importDuelLogJson / verifyReplayHash for portable replays.
+
+export const ENGINE_FEATURES = 'whatIfBid · momentumAnalytics · ratedRoundRobin(Elo+form) · exportDuelLogJson · importDuelLogJson · verifyReplayHash';
 
 export const DUEL_RULES = Object.freeze({
   ordersPerLeg: 30,
@@ -16,6 +21,93 @@ export const DUEL_RULES = Object.freeze({
   maxCeiling: 28,
   tieBreakSeat: 'A',
 });
+
+export function whatIfBid(entry, seat, hypotheticalBid) {
+  // What-if explorer for one revealed order: if `seat` ('A'|'B') had bid
+  // `hypotheticalBid` instead, would it have won, and what is the highest bid
+  // that would have flipped the order? Capacity is rewound to before the order
+  // (the winner's spent size is added back), so the answer uses only log data.
+  const order = { size: entry.size, ceiling: entry.ceiling, cost: entry.cost };
+  const capacityAfter = seat === 'A' ? entry.capacityAfterA : entry.capacityAfterB;
+  const capacityBefore = capacityAfter + (entry.winnerSeat === seat ? entry.size : 0);
+  const rivalBid = seat === 'A' ? entry.bidB : entry.bidA;
+  const rivalValid = seat === 'A' ? entry.validB : entry.validA;
+  const check = validateBid(hypotheticalBid, order, capacityBefore);
+  let wouldWin = false;
+  let outcome;
+  if (!check.valid) {
+    outcome = hypotheticalBid === null || hypotheticalBid === undefined
+      ? 'pass — no bid, no win' : `invalid: ${check.reason}`;
+  } else if (!rivalValid) {
+    wouldWin = true; outcome = 'only valid bid — wins the order';
+  } else if (hypotheticalBid < rivalBid) {
+    wouldWin = true; outcome = `lowest valid bid (rival ${rivalBid}) — wins`;
+  } else if (hypotheticalBid === rivalBid) {
+    wouldWin = seat === 'A';
+    outcome = seat === 'A' ? `tie at ${rivalBid} → Seat A wins` : `tie at ${rivalBid} → Seat A takes it`;
+  } else {
+    outcome = `above rival bid ${rivalBid} — lowest valid bid still wins`;
+  }
+  // Flip threshold: Seat A may match the rival (tie-break), Seat B must undercut
+  // by one; against a pass/invalid rival any valid bid up to the ceiling wins.
+  let thresholdBid = null;
+  if (order.size <= capacityBefore) {
+    thresholdBid = !rivalValid ? entry.ceiling : (seat === 'A' ? rivalBid : rivalBid - 1);
+    if (thresholdBid <= entry.cost) thresholdBid = null; // no valid bid is low enough
+  }
+  return {
+    seat, hypotheticalBid, valid: check.valid, reason: check.reason, wouldWin, outcome,
+    marginIfWin: wouldWin ? hypotheticalBid - entry.cost : 0,
+    thresholdBid,
+    thresholdMargin: thresholdBid === null ? null : thresholdBid - entry.cost,
+    capacityBefore, rivalBid, rivalValid,
+    blockedByCapacity: order.size > capacityBefore,
+  };
+}
+
+export function momentumAnalytics(entries, upToStep) {
+  // Momentum over the last 10 revealed orders plus a pace projection: current
+  // score extrapolated at the scoring rate so far over the orders that remain.
+  const played = entries.slice(0, upToStep);
+  const window = played.slice(-10);
+  const last = played[played.length - 1];
+  const points = (bot) => window.reduce((sum, e) => sum + (e.winnerBot === bot ? e.margin : 0), 0);
+  const wins = (bot) => window.filter((e) => e.winnerBot === bot).length;
+  const scoreA = last ? last.botAScoreAfter : 0;
+  const scoreB = last ? last.botBScoreAfter : 0;
+  const ordersLeft = Math.max(0, DUEL_RULES.ordersPerLeg * DUEL_RULES.legs - upToStep);
+  const pace = (score) => (upToStep > 0 ? Math.round(score + (score / upToStep) * ordersLeft) : score);
+  return {
+    windowSize: window.length,
+    pointsA: points('A'), pointsB: points('B'),
+    winsA: wins('A'), winsB: wins('B'),
+    momentum: points('A') - points('B'),
+    scoreA, scoreB, ordersLeft,
+    capacityLeftA: last ? last.botACapacityAfter : DUEL_RULES.startCapacity,
+    capacityLeftB: last ? last.botBCapacityAfter : DUEL_RULES.startCapacity,
+    projectedA: pace(scoreA), projectedB: pace(scoreB),
+    windowMarginsA: window.map((e) => (e.winnerBot === 'A' ? e.margin : 0)),
+    windowMarginsB: window.map((e) => (e.winnerBot === 'B' ? e.margin : 0)),
+  };
+}
+
+export function exportDuelLogJson(log) {
+  // Portable replay document: orders, both legs, every bid/pass/reason, totals, hash.
+  return JSON.stringify(log, null, 2);
+}
+
+export function verifyReplayHash(log) {
+  const recomputed = hashDuelLog(log);
+  return { ok: recomputed === log.hash, expected: log.hash, recomputed };
+}
+
+export function importDuelLogJson(text) {
+  const parsed = JSON.parse(text);
+  if (parsed.schema !== 'botarena/duel-log/v1') throw new Error('Not a botarena/duel-log/v1 document.');
+  const check = verifyReplayHash(parsed);
+  if (!check.ok) throw new Error(`Hash mismatch: log says #${check.expected}, recomputed #${check.recomputed}. The log was altered.`);
+  return parsed;
+}
 
 export function seededRng(seed) {
   // mulberry32: tiny deterministic PRNG; the same seed always yields the same stream.
@@ -209,9 +301,13 @@ export function explainOrder(entry, nameSeatA = 'Seat A', nameSeatB = 'Seat B') 
 }
 
 export function runRoundRobin(bots, seeds) {
-  // Every ordered pair (both seat orders) over the same seed set: seat advantage cancels out.
+  // Rated round-robin: every ordered pair (both seat orders) over the same seed
+  // set, so seat advantage cancels out. Alongside W/D/L and league points each
+  // bot carries an Elo-style rating (start 1500, K=24, updated duel by duel in
+  // deterministic order) and its form — the last five duel results.
   const table = new Map(bots.map((bot) => [bot.id, {
-    bot, played: 0, wins: 0, draws: 0, losses: 0, leaguePoints: 0, scoreFor: 0, scoreAgainst: 0,
+    bot, played: 0, wins: 0, draws: 0, losses: 0, leaguePoints: 0,
+    scoreFor: 0, scoreAgainst: 0, rating: 1500, results: [],
   }]));
   for (const botA of bots) {
     for (const botB of bots) {
@@ -223,6 +319,12 @@ export function runRoundRobin(bots, seeds) {
         rowA.played += 1; rowB.played += 1;
         rowA.scoreFor += log.totalA; rowA.scoreAgainst += log.totalB;
         rowB.scoreFor += log.totalB; rowB.scoreAgainst += log.totalA;
+        const scoreA = log.winner === 'draw' ? 0.5 : log.winner === 'A' ? 1 : 0;
+        const expectedA = 1 / (1 + 10 ** ((rowB.rating - rowA.rating) / 400));
+        rowA.rating += 24 * (scoreA - expectedA);
+        rowB.rating += 24 * ((1 - scoreA) - (1 - expectedA));
+        rowA.results.push(scoreA === 1 ? 'W' : scoreA === 0.5 ? 'D' : 'L');
+        rowB.results.push(scoreA === 0 ? 'W' : scoreA === 0.5 ? 'D' : 'L');
         if (log.winner === 'draw') {
           rowA.draws += 1; rowB.draws += 1; rowA.leaguePoints += 1; rowB.leaguePoints += 1;
         } else if (log.winner === 'A') {
@@ -234,6 +336,12 @@ export function runRoundRobin(bots, seeds) {
     }
   }
   return [...table.values()]
-    .map((row) => ({ ...row, avgScore: row.scoreFor / row.played, avgDiff: (row.scoreFor - row.scoreAgainst) / row.played }))
-    .sort((x, y) => y.leaguePoints - x.leaguePoints || y.avgDiff - x.avgDiff || y.avgScore - x.avgScore);
+    .map((row) => ({
+      ...row,
+      rating: Math.round(row.rating),
+      form: row.results.slice(-5),
+      avgScore: row.scoreFor / row.played,
+      avgDiff: (row.scoreFor - row.scoreAgainst) / row.played,
+    }))
+    .sort((x, y) => y.leaguePoints - x.leaguePoints || y.rating - x.rating || y.avgDiff - x.avgDiff);
 }

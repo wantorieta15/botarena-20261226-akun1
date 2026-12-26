@@ -2,8 +2,12 @@
 // output directory, then writes dossier.json with make.fun's own dossier library so the
 // scorer sees exactly the bytes this program produced. Node 22, standard library only,
 // no install step: `node main.ts` (MAKEFUN_OUTPUT_DIR overrides the /output default).
+// Revision 2 (26 Dec 2026): momentum analytics on the arena cover, what-if bid
+// explorer + export/import hash verification in Replay, rated leaderboard (Elo +
+// form), larger developer strip in Compare. Duel rules and the seed-7 showcase
+// (164-164 draw, hash 0f6c3afdec23) are unchanged; only analytics/UI were added.
 
-import { cpSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
@@ -29,7 +33,25 @@ function copyTreeIntoOutput(name: string): void {
   console.log(`copied ${name}/ -> ${to}`);
 }
 
+function assertScreenshotCaps(): void {
+  // Fail the build here, not at the gate: exactly the four pinned screenshots,
+  // each within the per-file byte cap, checked before anything is copied.
+  const shotsDir = join(repoRoot, 'screenshots');
+  const files = readdirSync(shotsDir).filter((name) => name.endsWith('.jpg')).sort();
+  if (files.length !== GATE_CAPS.screenshots.max) {
+    throw new Error(`expected ${GATE_CAPS.screenshots.max} screenshots, found ${files.length}: ${files.join(', ')}`);
+  }
+  for (const name of files) {
+    const size = statSync(join(shotsDir, name)).size;
+    if (size > GATE_CAPS.screenshots.max_bytes) {
+      throw new Error(`screenshot ${name} is ${size} bytes, over the ${GATE_CAPS.screenshots.max_bytes}-byte cap`);
+    }
+    console.log(`screenshot ${name}: ${size} bytes (cap ${GATE_CAPS.screenshots.max_bytes})`);
+  }
+}
+
 function main(): void {
+  assertScreenshotCaps();
   mkdirSync(outputDir, { recursive: true });
   copyTreeIntoOutput('game');
   copyTreeIntoOutput('screenshots');

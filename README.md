@@ -25,18 +25,26 @@ node serve.ts 8080     # custom port
 ```
 
 Screenshot states are pinned by URL, e.g. `/?shot=arena&seed=7`,
-`/?shot=replay&seed=7`, `/?shot=leaderboard`, `/?shot=compare`.
+`/?shot=replay&seed=7&step=45`, `/?shot=leaderboard`, `/?shot=compare`.
 
 ## The five screens
 
 - **Arena** — pick two bots and a seed, then play, pause or step order by order. Both
   sealed bids, the winner, remaining capacity (pips), running scores, leg 1/2 and the
-  tie-break rule are always on screen, with a score-race chart and order history.
+  tie-break rule are always on screen, with **momentum analytics** per bot (points won
+  over the last 10 orders, a bar per order, pace projection, capacity left), a
+  score-race chart and order history. The live chart never spoils the final score.
 - **Replay** — re-open any finished duel from its seed, scrub all 60 orders, and read
   exactly why each order went the way it did. Seed and hash are shown at display size.
-- **Leaderboard** — round-robin over all eight bots: every ordered pair (both seat
-  orders), 10 seeds per pairing, 560 duels, W/D/L, league points 3/1/0, average score
-  and average difference.
+  The **what-if bid explorer** shows the exact bid that would have flipped the selected
+  order for the losing bot (e.g. seed 7, leg 2 order 15: Sniper in Seat B tied 17–17
+  and lost to Seat A; `bid ≤ 16 would have won · +13`), with a stepper/slider across
+  every legal bid. **Export log JSON** and **Import & verify hash** sit under the
+  timeline with a live `✓ HASH VERIFIED` badge.
+- **Leaderboard** — **rated** round-robin over all eight bots: every ordered pair (both
+  seat orders), 10 seeds per pairing, 560 duels, Elo-style rating (start 1500, K=24,
+  updated duel by duel), form over the last five duels, W/D/L, league points 3/1/0,
+  average score and average difference.
 - **Compare** — Taktik v1 vs v2 against the same three opponents on the same 12 seeds,
   with the average-score delta and the individual orders whose outcome changed.
 - **Developer** — the bot interface, a copy-paste example, and full duel-log
@@ -113,7 +121,11 @@ identical log → identical hash, on any machine. Export a log from the Develope
 change one bid, and import rejects it with a hash mismatch.
 
 Showcase: seed 7, Sniper vs Taktik v2 finishes **164–164, a draw**, hash
-`#0f6c3afdec23` — including a 17–17 tie in leg 2 that Seat A takes.
+`#0f6c3afdec23` — including a 17–17 tie in leg 2 that Seat A takes. Analytics run on
+the same log: `whatIfBid(entry, seat, bid)` (flip threshold for the losing seat),
+`momentumAnalytics(entries, step)` (last-10 pace + projection), and
+`exportDuelLogJson` / `importDuelLogJson` / `verifyReplayHash` for portable,
+tamper-evident replays.
 
 ## Verify it yourself
 
@@ -123,8 +135,10 @@ node tools/verify.mjs
 
 Checks determinism (20 seeds × every ordered pair, run twice), rule invariants over
 200 duels (valid-bid bounds, capacity never negative, totals equal summed margins,
-ties to Seat A, seats swap), and leaderboard consistency (W+D+L, league points),
-then prints the bot strength table.
+ties to Seat A, seats swap), leaderboard consistency (W+D+L, league points, rating and
+form), every what-if flip threshold over 30 duels (threshold bid wins, threshold + 1
+loses), momentum sums, and export/import roundtrip with tamper rejection, then prints
+the bot strength table.
 
 ## Build the entry dossier
 
@@ -143,10 +157,12 @@ caps (text 163840 bytes, 4 screenshots ≤ 262144 bytes each, 993 game files,
 ```
 game/index.html   page shell (offline, no external fonts or scripts)
 game/style.css    dark arena theme, teal vs amber, oversized numerals
-game/engine.js    seededRng · generateOrders · runDuel · hashDuelLog · explainOrder · runRoundRobin
+game/engine.js    whatIfBid · momentumAnalytics · exportDuelLogJson · importDuelLogJson
+                  verifyReplayHash · seededRng · generateOrders · runDuel · hashDuelLog
+                  explainOrder · runRoundRobin (rated: Elo + form)
 game/bots.js      BOT_INTERFACE · makeBot · eight deterministic bots · botById
-game/app.js       renderArena · renderReplay · renderLeaderboard · renderCompare · renderDeveloper
-                  exportDuelLogJson · importDuelLogJson
+game/app.js       renderArena (momentum) · renderReplay (what-if + export/import verify)
+                  renderLeaderboard (rating + form) · renderCompare · renderDeveloper
 main.ts           copies game/ + screenshots/, writes dossier.json
 serve.ts          local static preview server (Node stdlib)
 shots.json        the four screenshot states and viewports

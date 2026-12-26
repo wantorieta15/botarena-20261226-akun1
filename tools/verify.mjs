@@ -1,6 +1,9 @@
 // BotArena verification: determinism, rule invariants, leaderboard consistency.
 // Run: node tools/verify.mjs   (outside game/, never shipped in the dossier)
-import { runDuel, runRoundRobin, generateOrders, validateBid, DUEL_RULES } from '../game/engine.js';
+import {
+  runDuel, runRoundRobin, generateOrders, validateBid, DUEL_RULES,
+  whatIfBid, momentumAnalytics, exportDuelLogJson, importDuelLogJson, verifyReplayHash,
+} from '../game/engine.js';
 import { ALL_BOTS } from '../game/bots.js';
 
 let failures = 0;
@@ -88,11 +91,56 @@ for (const row of board) {
 }
 console.log('\nleaderboard (12 seeds x both seat orders, 168 duels per bot):');
 for (const [i, row] of board.entries()) {
-  console.log(`${i + 1}. ${row.bot.name.padEnd(12)} ${row.wins}W ${row.draws}D ${row.losses}L  pts ${row.leaguePoints}  avg ${row.avgScore.toFixed(1)}  diff ${row.avgDiff >= 0 ? '+' : ''}${row.avgDiff.toFixed(1)}`);
+  console.log(`${i + 1}. ${row.bot.name.padEnd(12)} rating ${row.rating}  form ${row.form.join('')}  ${row.wins}W ${row.draws}D ${row.losses}L  pts ${row.leaguePoints}  avg ${row.avgScore.toFixed(1)}  diff ${row.avgDiff >= 0 ? '+' : ''}${row.avgDiff.toFixed(1)}`);
 }
+
+// 4) What-if explorer, momentum, export/import roundtrip, rated leaderboard fields.
+let whatIfChecked = 0;
+for (let seed = 1; seed <= 30; seed += 1) {
+  const log = runDuel(ALL_BOTS[seed % ALL_BOTS.length], ALL_BOTS[(seed * 5 + 2) % ALL_BOTS.length], seed);
+  for (const leg of log.legs) {
+    for (const entry of leg.entries) {
+      for (const seat of ['A', 'B']) {
+        const probe = whatIfBid(entry, seat, entry.ceiling);
+        if (probe.thresholdBid !== null) {
+          check(whatIfBid(entry, seat, probe.thresholdBid).wouldWin, `threshold bid wins seed ${seed}`);
+          check(whatIfBid(entry, seat, probe.thresholdBid).marginIfWin === probe.thresholdMargin, 'threshold margin');
+          if (probe.thresholdBid < entry.ceiling) {
+            check(!whatIfBid(entry, seat, probe.thresholdBid + 1).wouldWin, `threshold+1 loses seed ${seed}`);
+          }
+          whatIfChecked += 1;
+        }
+        if (probe.blockedByCapacity) {
+          check(!whatIfBid(entry, seat, entry.cost + 1).valid, 'capacity-blocked bid invalid');
+        }
+      }
+    }
+  }
+  const flat = log.legs.flatMap((leg) => leg.entries);
+  const momentum = momentumAnalytics(flat, 45);
+  const windowPoints = (bot) => flat.slice(35, 45).reduce((s, e) => s + (e.winnerBot === bot ? e.margin : 0), 0);
+  check(momentum.pointsA === windowPoints('A') && momentum.pointsB === windowPoints('B'), 'momentum last-10 points');
+  check(momentum.ordersLeft === 15 && momentum.windowSize === 10, 'momentum window/orders left');
+  const roundtrip = importDuelLogJson(exportDuelLogJson(log));
+  check(roundtrip.hash === log.hash && verifyReplayHash(roundtrip).ok, 'export/import roundtrip hash');
+  const tampered = JSON.parse(exportDuelLogJson(log));
+  tampered.totalA += 1;
+  check(!verifyReplayHash(tampered).ok, 'tampered log fails verifyReplayHash');
+  let rejected = false;
+  try { importDuelLogJson(JSON.stringify(tampered)); } catch { rejected = true; }
+  check(rejected, 'tampered log rejected on import');
+}
+for (const row of board) {
+  check(Number.isInteger(row.rating) && row.rating > 1000 && row.rating < 2000, `rating sane for ${row.bot.name}`);
+  check(row.form.length === 5 && row.form.every((r) => ['W', 'D', 'L'].includes(r)), `form last-5 for ${row.bot.name}`);
+}
+console.log(`\nwhat-if: ${whatIfChecked} flip thresholds verified (threshold wins, threshold+1 loses); momentum + export/import roundtrip + tamper rejection OK`);
 
 const showcase = runDuel(ALL_BOTS.find((b) => b.id === 'sniper'), ALL_BOTS.find((b) => b.id === 'taktik-v2'), 7);
 console.log(`\nshowcase seed 7 Sniper vs Taktik v2: ${showcase.totalA}-${showcase.totalB} (${showcase.winnerName}) hash #${showcase.hash}`);
+const tieEntry = showcase.legs[1].entries[14];
+const flip = whatIfBid(tieEntry, 'B', 16);
+console.log(`what-if leg 2 order 15: Sniper (Seat B) bid <= ${flip.thresholdBid} would have won (+${flip.thresholdMargin}); bid 17 ties and Seat A takes it`);
 
 if (failures > 0) {
   console.error(`\n${failures} FAILURES`);

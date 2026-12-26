@@ -85,7 +85,7 @@ export const taktikV1Bot = makeBot({
 });
 
 export const taktikV2Bot = makeBot({
-  id: 'taktik-v2', name: 'Taktik v2', version: '2', style: 'v1 + density shading, Seat-B undercut, endgame spend-down', color: '#818cf8',
+  id: 'taktik-v2', name: 'Taktik v2', version: '2', style: 'Density shading, Seat-B undercut, endgame spend', color: '#818cf8',
   bid: (state) => taktikBid(state, true),
 });
 
